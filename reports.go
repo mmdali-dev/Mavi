@@ -85,14 +85,14 @@ func paged(c fiber.Ctx, db *gorm.DB, q, order string, args []any, p, l int) erro
 	return reply(c, fiber.Map{"items": a, "total": n, "page": p, "limit": l}, e)
 }
 
-const unitQ = "SELECT u.id,u.name,u.amount,u.delivery_status,u.payment_status,o.code,o.table_number,o.created FROM units u JOIN orders o ON o.id=u.order_id"
+const unitQ = "SELECT u.id,u.name,u.amount,u.delivery_status,u.payment_status,o.code,o.table_number,o.created,o.customer_name FROM units u JOIN orders o ON o.id=u.order_id"
 
 func (s *Server) units(c fiber.Ctx) error {
 	p, l, e := page(c, "table payment delivery q period from to")
 	if e != nil {
 		return e
 	}
-	q := unitQ + " WHERE 1=1"
+	q := strings.Replace(unitQ, " FROM units u", ",(SELECT coalesce(sum(invoice.amount),0) FROM units invoice WHERE invoice.order_id=o.id AND invoice.delivery_status<>'canceled') AS invoice_total FROM units u", 1) + " WHERE 1=1"
 	a := []any{}
 	add := func(cond string, v any) { q += " AND " + cond; a = append(a, v) }
 	if t := c.Query("table"); t != "" {
@@ -153,7 +153,7 @@ func (s *Server) units(c fiber.Ctx) error {
 	if !hi.IsZero() {
 		add("o.created<?", stamp(hi))
 	}
-	return paged(c, s.DB, q, "o.created DESC,u.id DESC", a, p, l)
+	return paged(c, s.DB, q, "o.created DESC,o.id DESC,u.id DESC", a, p, l)
 }
 func (s *Server) detail(c fiber.Ctx) error {
 	id := c.Params("id")

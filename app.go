@@ -118,16 +118,19 @@ type Config struct {
 	Now                              func() time.Time
 }
 type Server struct {
-	App       *fiber.App
-	DB        *gorm.DB
-	cfg       Config
-	tables    map[int]bool
-	menuMu    sync.Mutex
-	menuJSON  []byte
-	menuGzip  []byte
-	menuETag  string
-	menuUntil time.Time
-	uploadMu  sync.Mutex
+	App              *fiber.App
+	DB               *gorm.DB
+	cfg              Config
+	tables           map[int]bool
+	menuMu           sync.Mutex
+	menuJSON         []byte
+	menuGzip         []byte
+	menuETag         string
+	menuUntil        time.Time
+	mediaMu          sync.Mutex
+	publicMedia      map[string]struct{}
+	publicMediaUntil time.Time
+	uploadMu         sync.Mutex
 }
 
 var zone, _ = time.LoadLocation("Asia/Tehran")
@@ -434,13 +437,13 @@ func New(cfg Config) (*Server, error) {
 			}
 		}
 	}
-	if e = s.Clean(); e != nil {
-		s.Close()
-		return nil, e
-	}
 	return s, nil
 }
-func (s *Server) Close() { db, _ := s.DB.DB(); db.Close() }
+func (s *Server) Close() {
+	s.DB.Exec("PRAGMA optimize")
+	db, _ := s.DB.DB()
+	db.Close()
+}
 
 func openDB(cfg Config) (*gorm.DB, error) {
 	if e := os.MkdirAll(filepath.Join(cfg.Dir, "media"), 0700); e != nil {
@@ -457,10 +460,10 @@ func openDB(cfg Config) (*gorm.DB, error) {
 		if err := tx.Raw("PRAGMA user_version").Scan(&version).Error; err != nil {
 			return err
 		}
-		if version == 4 {
+		if version == 6 {
 			return nil
 		}
-		if version < 0 || version > 3 {
+		if version < 0 || version > 5 {
 			return errors.New("unsupported migration")
 		}
 		if version == 0 {
@@ -491,10 +494,38 @@ PRAGMA user_version=3;`).Error; err != nil {
 				return err
 			}
 		}
-		return tx.Exec(`CREATE INDEX orders_mobile_created ON orders(mobile,created DESC,id DESC);
+		if version < 4 {
+			if err := tx.Exec(`CREATE INDEX orders_mobile_created ON orders(mobile,created DESC,id DESC);
 CREATE INDEX media_created ON media(created);
 INSERT INTO migrations VALUES(4);
-PRAGMA user_version=4;`).Error
+PRAGMA user_version=4;`).Error; err != nil {
+				return err
+			}
+		}
+		if version < 5 {
+			if err := tx.Exec(`ALTER TABLE orders ADD COLUMN customer_name TEXT NOT NULL DEFAULT '';
+DROP TRIGGER events_no_delete;
+CREATE TRIGGER events_no_delete BEFORE DELETE ON events WHEN EXISTS(SELECT 1 FROM units WHERE id=OLD.unit_id) BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER units_delete_events AFTER DELETE ON units BEGIN DELETE FROM events WHERE unit_id=OLD.id; END;
+INSERT INTO migrations VALUES(5);
+PRAGMA user_version=5;`).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Exec(`DROP INDEX IF EXISTS orders_mobile;
+DROP INDEX IF EXISTS products_category;
+DROP INDEX IF EXISTS media_created;
+CREATE INDEX IF NOT EXISTS categories_position ON categories(position,id);
+CREATE INDEX IF NOT EXISTS banners_position ON banners(position,id);
+CREATE INDEX IF NOT EXISTS products_position ON products(position,id);
+CREATE INDEX IF NOT EXISTS products_category_position ON products(category_id,position,id);
+CREATE INDEX IF NOT EXISTS units_delivery_order ON units(delivery_status,order_id);
+CREATE INDEX IF NOT EXISTS units_payment_order ON units(payment_status,order_id);
+ALTER TABLE media DROP COLUMN mime;
+ALTER TABLE media DROP COLUMN created;
+ANALYZE;
+INSERT INTO migrations VALUES(6);
+PRAGMA user_version=6;`).Error
 	})
 	if e != nil {
 		pool.Close()

@@ -36,9 +36,10 @@ type Item struct {
 	Price   Number `json:"expected_price"`
 }
 type OrderInput struct {
-	Table  Number `json:"table"`
-	Mobile string `json:"mobile"`
-	Items  []Item `json:"items"`
+	CustomerName string `json:"customer_name,omitempty"`
+	Table        Number `json:"table"`
+	Mobile       string `json:"mobile"`
+	Items        []Item `json:"items"`
 }
 type Manual struct {
 	OrderInput
@@ -69,6 +70,7 @@ func (s *Server) order(manual bool) fiber.Handler {
 		if manual {
 			src = "manual"
 			e = body(c, &v)
+			v.Actor = "کارمند کافه"
 		} else {
 			e = body(c, &v.OrderInput)
 			v.Actor = "مشتری"
@@ -77,7 +79,7 @@ func (s *Server) order(manual bool) fiber.Handler {
 			return e
 		}
 		key := c.Get("Idempotency-Key")
-		v.Actor = strings.TrimSpace(v.Actor)
+		v.CustomerName = strings.TrimSpace(v.CustomerName)
 		v.Note = strings.TrimSpace(v.Note)
 		enteredMobile := strings.TrimSpace(v.Mobile) != ""
 		v.Mobile = phone(v.Mobile)
@@ -88,8 +90,8 @@ func (s *Server) order(manual bool) fiber.Handler {
 			return fieldError("table", "شماره میز معتبر این کافه را وارد کنید.")
 		case (!manual || enteredMobile) && !mobileRE.MatchString(v.Mobile):
 			return fieldError("mobile", "شماره موبایل معتبر ایران را وارد کنید.")
-		case !validText(v.Actor, 80, true):
-			return fieldError("actor", "نام کارمند باید بین ۱ تا ۸۰ نویسه باشد.")
+		case !manual && v.CustomerName == "":
+			return fieldError("customer_name", "نام خود را وارد کنید.")
 		case !validText(v.Note, 500, false):
 			return fieldError("note", "یادداشت حداکثر ۵۰۰ نویسه است.")
 		case len(v.Items) == 0 || len(v.Items) > 60:
@@ -134,7 +136,7 @@ func (s *Server) order(manual bool) fiber.Handler {
 				return fail(503, "ظرفیت کدهای پیگیری تکمیل شده است.")
 			}
 			code = strconv.FormatInt(next+100, 10)
-			o := Order{TableNumber: int(v.Table), Mobile: v.Mobile, Created: now, Source: src, Note: v.Note, Code: code, Attempt: key, Digest: digest}
+			o := Order{CustomerName: v.CustomerName, TableNumber: int(v.Table), Mobile: v.Mobile, Created: now, Source: src, Note: v.Note, Code: code, Attempt: key, Digest: digest}
 			if err := tx.Table("orders").Create(&o).Error; err != nil {
 				return err
 			}
@@ -194,12 +196,13 @@ func (s *Server) track(c fiber.Ctx) error {
 	if e != nil {
 		return e
 	}
-	var a []trackedUnit
+	a := []trackedUnit{}
 	e = s.DB.Raw("SELECT name,amount,payment_status,delivery_status FROM units WHERE order_id=? ORDER BY id", o["id"]).Scan(&a).Error
 	return reply(c, fiber.Map{"table": o["table"], "units": a}, e)
 }
 
 type snapshot struct {
+	OrderID  int64  `json:"order_id"`
 	ID       int64  `json:"id"`
 	Amount   int64  `json:"amount"`
 	Delivery string `json:"delivery_status" gorm:"column:delivery_status"`
@@ -224,10 +227,10 @@ func (s *Server) action(commit bool) fiber.Handler {
 		if e := body(c, &v); e != nil {
 			return e
 		}
-		v.Actor = strings.TrimSpace(v.Actor)
+		v.Actor = "کارمند کافه"
 		v.Reason = strings.TrimSpace(v.Reason)
-		set := map[string]string{"deliver": "delivery_status='delivered'", "cancel": "delivery_status='canceled'", "pay": "payment_status='paid'", "refund": "payment_status='refunded'"}[v.Action]
-		if set == "" || len(v.IDs) == 0 || len(v.IDs) > 100 || commit && (!validText(v.Actor, 80, true) || !validText(v.Reason, 300, v.Action == "cancel")) {
+		set := map[string]string{"deliver": "delivery_status='delivered'", "cancel": "delivery_status='canceled'", "pay": "payment_status='paid'", "delete": ""}[v.Action]
+		if (set == "" && v.Action != "delete") || len(v.IDs) == 0 || len(v.IDs) > 100 || commit && (!validText(v.Actor, 80, true) || !validText(v.Reason, 300, v.Action == "cancel")) {
 			return invalid()
 		}
 		seen := map[int64]bool{}
@@ -242,7 +245,7 @@ func (s *Server) action(commit bool) fiber.Handler {
 		var total int64
 		e := s.DB.Transaction(func(tx *gorm.DB) error {
 			var all []snapshot
-			if e := tx.Raw("SELECT id,amount,delivery_status,payment_status FROM units WHERE id IN ? ORDER BY id", v.IDs).Scan(&all).Error; e != nil {
+			if e := tx.Raw("SELECT id,order_id,amount,delivery_status,payment_status FROM units WHERE id IN ? ORDER BY id", v.IDs).Scan(&all).Error; e != nil {
 				return e
 			}
 			for _, u := range all {
@@ -252,8 +255,8 @@ func (s *Server) action(commit bool) fiber.Handler {
 					ok = u.Delivery == "pending"
 				case "pay":
 					ok = u.Payment == "unpaid" && u.Delivery != "canceled"
-				case "refund":
-					ok = u.Payment == "paid" && u.Delivery == "canceled"
+				case "delete":
+					ok = true
 				}
 				if ok {
 					eligible = append(eligible, u)
@@ -275,6 +278,16 @@ func (s *Server) action(commit bool) fiber.Handler {
 			batch := token()
 			now := stamp(s.cfg.Now())
 			for _, u := range eligible {
+				if v.Action == "delete" {
+					removed := tx.Exec("DELETE FROM units WHERE id=? AND amount=? AND delivery_status=? AND payment_status=?", u.ID, u.Amount, u.Delivery, u.Payment)
+					if removed.Error != nil {
+						return removed.Error
+					}
+					if removed.RowsAffected != 1 {
+						return conflict()
+					}
+					continue
+				}
 				r := tx.Exec("UPDATE units SET "+set+" WHERE id=? AND amount=? AND delivery_status=? AND payment_status=?", u.ID, u.Amount, u.Delivery, u.Payment)
 				if r.Error != nil {
 					return r.Error
@@ -301,6 +314,7 @@ func (s *Server) action(commit bool) fiber.Handler {
 
 // Persistence projections. Clients receive only the explicitly selected DTO fields.
 type Order struct {
+	CustomerName                                         string
 	ID                                                   int64
 	Code, Created, Mobile, Source, Note, Attempt, Digest string
 	TableNumber                                          int

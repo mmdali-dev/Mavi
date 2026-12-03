@@ -13,6 +13,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -82,7 +83,15 @@ func (s *Server) sendCachedMenu(c fiber.Ctx) error {
 	return c.Send(s.menuJSON)
 }
 
-func (s *Server) invalidateMenu() { s.menuMu.Lock(); s.menuJSON = nil; s.menuMu.Unlock() }
+func (s *Server) invalidateMenu() {
+	s.menuMu.Lock()
+	s.menuJSON = nil
+	s.menuMu.Unlock()
+	s.mediaMu.Lock()
+	s.publicMedia = nil
+	s.publicMediaUntil = time.Time{}
+	s.mediaMu.Unlock()
+}
 
 var categoryColor = regexp.MustCompile(`^#[a-fA-F0-9]{6}$`)
 
@@ -339,7 +348,7 @@ func (s *Server) upload(c fiber.Ctx) error {
 		}
 		return closeErr
 	}
-	if e = s.DB.Exec("INSERT INTO media VALUES(?,?,?)", id, "image/"+kind, stamp(s.cfg.Now())).Error; e != nil {
+	if e = s.DB.Exec("INSERT INTO media(id) VALUES(?)", id).Error; e != nil {
 		os.Remove(p)
 		return e
 	}
@@ -351,64 +360,67 @@ func (s *Server) media(private bool) fiber.Handler {
 		if !tokenRE.MatchString(id) {
 			return missing()
 		}
-		q := "SELECT mime FROM media WHERE id=?"
 		if !private {
-			q += " AND (EXISTS(SELECT 1 FROM products p JOIN categories c ON c.id=p.category_id WHERE p.image=media.id AND NOT p.archived AND c.active) OR EXISTS(SELECT 1 FROM banners WHERE active AND image=media.id))"
-		}
-		r, e := one(s.DB, q, id)
-		if e != nil {
-			return e
+			ok, e := s.publicMediaAllowed(id)
+			if e != nil {
+				return e
+			}
+			if !ok {
+				return missing()
+			}
 		}
 		f, e := os.Open(filepath.Join(s.cfg.Dir, "media", id))
 		if e != nil {
 			return missing()
 		}
-		c.Set("Content-Type", r["mime"].(string))
 		st, e := f.Stat()
 		if e != nil {
 			f.Close()
 			return e
 		}
-		c.Set("Cache-Control", "private, max-age=31536000, immutable")
+		var head [512]byte
+		n, e := io.ReadFull(f, head[:])
+		if e != nil && e != io.ErrUnexpectedEOF && e != io.EOF {
+			f.Close()
+			return e
+		}
+		kind := http.DetectContentType(head[:n])
+		if !strings.HasPrefix(kind, "image/") {
+			f.Close()
+			return missing()
+		}
+		if _, e = f.Seek(0, io.SeekStart); e != nil {
+			f.Close()
+			return e
+		}
+		c.Set("Content-Type", kind)
+		c.Set("X-Content-Type-Options", "nosniff")
+		if private {
+			c.Set("Cache-Control", "private, max-age=31536000, immutable")
+		} else {
+			c.Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
 		return c.SendStream(f, int(st.Size()))
 	}
 }
-func (s *Server) Clean() error {
-	refs, e := rows(s.DB, "DELETE FROM media WHERE created<? AND NOT EXISTS(SELECT 1 FROM banners WHERE image=media.id) AND NOT EXISTS(SELECT 1 FROM products WHERE image=media.id) RETURNING id", stamp(s.cfg.Now().Add(-24*time.Hour)))
-	if e != nil {
-		return e
-	}
-	for _, r := range refs {
-		if e = os.Remove(filepath.Join(s.cfg.Dir, "media", r["id"].(string))); e != nil && !os.IsNotExist(e) {
-			return e
-		}
-	}
-	// Recover a file left between file creation/deletion and its database transaction.
-	dir := filepath.Join(s.cfg.Dir, "media")
-	entries, e := os.ReadDir(dir)
-	if e != nil {
-		return e
-	}
-	for _, f := range entries {
-		if !f.Type().IsRegular() || !tokenRE.MatchString(f.Name()) {
-			continue
-		}
-		st, e := f.Info()
+func (s *Server) publicMediaAllowed(id string) (bool, error) {
+	s.mediaMu.Lock()
+	defer s.mediaMu.Unlock()
+	now := s.cfg.Now()
+	if s.publicMedia == nil || !now.Before(s.publicMediaUntil) {
+		rs, e := rows(s.DB, "SELECT image FROM products p JOIN categories c ON c.id=p.category_id WHERE NOT p.archived AND c.active AND p.image IS NOT NULL UNION SELECT image FROM banners WHERE active")
 		if e != nil {
-			return e
+			return false, e
 		}
-		if st.ModTime().After(s.cfg.Now().Add(-24 * time.Hour)) {
-			continue
-		}
-		var n int64
-		if e = s.DB.Raw("SELECT count(*) FROM media WHERE id=?", f.Name()).Scan(&n).Error; e != nil {
-			return e
-		}
-		if n == 0 {
-			if e = os.Remove(filepath.Join(dir, f.Name())); e != nil {
-				return e
+		set := make(map[string]struct{}, len(rs))
+		for _, r := range rs {
+			if v, ok := r["image"].(string); ok && v != "" {
+				set[v] = struct{}{}
 			}
 		}
+		s.publicMedia = set
+		s.publicMediaUntil = now.Add(30 * time.Second)
 	}
-	return nil
+	_, ok := s.publicMedia[id]
+	return ok, nil
 }
